@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101827">
+<title>ESP32 24/7 Monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#101827;--panel:#1b293b;--muted:#9aabc0;--green:#42d392;--line:#304158}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f4f7fb;font:16px system-ui, sans-serif;padding:22px}
+main{max-width:620px;margin:auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0 24px}
+h1{font-size:22px;margin:0}
+.status{font-size:13px;border:1px solid var(--line);border-radius:99px;padding:7px 11px;color:var(--muted)}
+.status.on{color:var(--green);border-color:var(--green)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;margin:14px 0}
+.label{color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+.value{font-size:clamp(30px,8vw,48px);font-weight:750;margin:8px 0 2px;letter-spacing:-1px}
+.sub{color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+button{border:0;border-radius:12px;padding:14px 16px;font-weight:700;font-size:15px;cursor:pointer;background:var(--green);color:#082016}
+button.secondary{background:#34465e;color:white}
+button.danger{background:#613c46;color:#fff}
+button:disabled{opacity:.4;cursor:not-allowed}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#log{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);white-space:pre-wrap;max-height:130px;overflow:auto}
+footer{color:var(--muted);font-size:12px;line-height:1.5;margin:22px 2px}
+@media(max-width:420px){body{padding:15px}.grid{grid-template-columns:1fr}.actions{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>ESP32 24/7 Monitor</h1>
+  <span id="status" class="status">Desconectado</span>
+</header>
+
+<section class="panel">
+  <div class="label">Tempo desde a última inicialização</div>
+  <div id="uptime" class="value">--:--:--</div>
+  <div class="sub">Atualizado pela ESP32 via Bluetooth BLE</div>
+</section>
+
+<div class="grid">
+  <section class="panel">
+    <div class="label">Eventos registrados</div>
+    <div id="events" class="value">0</div>
+    <div class="sub">Salvos na memória da ESP32</div>
+  </section>
+  <section class="panel">
+    <div class="label">Última atualização</div>
+    <div id="updated" class="value" style="font-size:25px">--:--:--</div>
+    <div class="sub">Horário do celular</div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="label">Controles</div>
+  <div class="actions" style="margin-top:14px">
+    <button id="connect">Conectar Bluetooth</button>
+    <button id="disconnect" class="secondary" disabled>Desconectar</button>
+    <button id="add" disabled>+ Registrar evento</button>
+    <button id="reset" class="danger" disabled>Zerar eventos</button>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="label">Registro de atividade</div>
+  <div id="log" style="margin-top:12px">Aguardando conexão...</div>
+</section>
+
+<footer>
+  O tempo exibido começa quando a ESP32 liga e reinicia quando ela perde a alimentação ou reinicia.
+  A contagem de eventos fica salva na memória não volátil. O celular pode se desconectar:
+  a ESP32 continua contando e atualiza os dados quando você reconectar.
+</footer>
+</main>
+
+<script>
+const SERVICE_UUID = "12345678-1234-1234-1234-1234567890ab";
+const STATUS_UUID  = "12345678-1234-1234-1234-1234567890ac";
+const COMMAND_UUID = "12345678-1234-1234-1234-1234567890ad";
+
+let device = null;
+let server = null;
+let commandCharacteristic = null;
+let statusCharacteristic = null;
+
+const $ = id => document.getElementById(id);
+function log(message) {
+  const stamp = new Date().toLocaleTimeString();
+  $("log").textContent = `[${stamp}] ${message}\n` + $("log").textContent;
+}
+function setConnected(connected) {
+  $("status").textContent = connected ? "Conectado" : "Desconectado";
+  $("status").classList.toggle("on", connected);
+  $("connect").disabled = connected;
+  $("disconnect").disabled = !connected;
+  $("add").disabled = !connected;
+  $("reset").disabled = !connected;
+}
+function formatUptime(totalSeconds) {
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const hhmmss = [hours, minutes, seconds].map(v => String(v).padStart(2,"0")).join(":");
+  return days > 0 ? `${days}d ${hhmmss}` : hhmmss;
+}
+function handleStatus(event) {
+  try {
+    const text = new TextDecoder().decode(event.target.value);
+    const data = JSON.parse(text);
+    $("uptime").textContent = formatUptime(Number(data.uptime));
+    $("events").textContent = Number(data.events).toLocaleString("pt-BR");
+    $("updated").textContent = new Date().toLocaleTimeString();
+  } catch (error) {
+    log("Não foi possível interpretar os dados recebidos.");
+  }
+}
+async function sendCommand(command) {
+  if (!commandCharacteristic) return;
+  await commandCharacteristic.writeValue(new TextEncoder().encode(command));
+  log(command === "EVENT" ? "Pedido para registrar evento enviado." : "Pedido para zerar eventos enviado.");
+}
+async function connect() {
+  if (!navigator.bluetooth) {
+    alert("Este navegador não oferece Web Bluetooth. Use um navegador compatível com BLE; no iPhone, o Safari/Chrome padrão não oferece suporte nativo.");
+    return;
+  }
+  try {
+    log("Procurando ESP32...");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: "ESP32-24-7-Monitor" }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener("gattserverdisconnected", () => {
+      setConnected(false);
+      commandCharacteristic = null;
+      statusCharacteristic = null;
+      log("Bluetooth desconectado. A ESP32 continua funcionando.");
+    });
+
+    server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    statusCharacteristic = await service.getCharacteristic(STATUS_UUID);
+    commandCharacteristic = await service.getCharacteristic(COMMAND_UUID);
+    await statusCharacteristic.startNotifications();
+    statusCharacteristic.addEventListener("characteristicvaluechanged", handleStatus);
+
+    setConnected(true);
+    log("Conectado a " + device.name + ".");
+    const firstValue = await statusCharacteristic.readValue();
+    handleStatus({target: {value: firstValue}});
+  } catch (error) {
+    log("Falha na conexão: " + error.message);
+    setConnected(false);
+  }
+}
+async function disconnect() {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+}
+$("connect").addEventListener("click", connect);
+$("disconnect").addEventListener("click", disconnect);
+$("add").addEventListener("click", () => sendCommand("EVENT").catch(e => log(e.message)));
+$("reset").addEventListener("click", async () => {
+  if (confirm("Tem certeza de que deseja zerar a contagem de eventos?")) {
+    try { await sendCommand("RESET"); } catch(e) { log(e.message); }
+  }
+});
+setConnected(false);
+if (!navigator.bluetooth) {
+  log("Web Bluetooth não detectado neste navegador. Consulte o README.");
+}
+</script>
+</body>
+</html>
